@@ -33,8 +33,17 @@ TEXT_MODEL = "deepseek-ai/deepseek-v4-flash"
 # Modèle vision (lit les photos)
 VISION_MODEL = "meta/llama-3.2-90b-vision-instruct"
 
+# Fallback léger si le modèle texte principal est lent ou surchargé
+FALLBACK_MODEL = "meta/llama-3.1-8b-instruct"
+
 # Intervalle minimum entre chaque edit (en secondes)
-EDIT_INTERVAL = 0.7
+EDIT_INTERVAL = 2.0
+
+# Timeout maximal pour une réponse du modèle
+RESPONSE_TIMEOUT = 15
+
+# Limite simple de concurrence pour éviter de surcharger l'endpoint
+SEMAPHORE = asyncio.Semaphore(3)
 
 
 async def keep_typing(context, chat_id, stop_event):
@@ -55,14 +64,15 @@ async def stream_response(sent, messages, model):
     stream = await client.chat.completions.create(
         model=model,
         messages=messages,
-        temperature=1,
-        top_p=0.95,
-        max_tokens=2048,
-        extra_body={"chat_template_kwargs": {"thinking": True, "reasoning_effort": "high"}},
+        temperature=0.7,
+        top_p=0.9,
+        max_tokens=500,
         stream=True
     )
 
     async for chunk in stream:
+        await asyncio.sleep(0)
+
         if chunk.choices and chunk.choices[0].delta.content:
             response += chunk.choices[0].delta.content
 
@@ -75,6 +85,24 @@ async def stream_response(sent, messages, model):
                     pass
 
     return response
+
+
+async def generate_response(sent, messages, primary_model, fallback_model=None):
+    """Exécute une requête IA avec limitation de concurrence et fallback éventuel."""
+    async with SEMAPHORE:
+        try:
+            return await asyncio.wait_for(
+                stream_response(sent, messages, primary_model),
+                timeout=RESPONSE_TIMEOUT
+            )
+        except (asyncio.TimeoutError, Exception):
+            if not fallback_model:
+                raise
+
+        return await asyncio.wait_for(
+            stream_response(sent, messages, fallback_model),
+            timeout=RESPONSE_TIMEOUT
+        )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -103,12 +131,15 @@ async def help_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": question}
         ]
-        response = await stream_response(sent, messages, TEXT_MODEL)
+        response = await generate_response(sent, messages, TEXT_MODEL, FALLBACK_MODEL)
 
         if response:
             await sent.edit_text(f"{response}\n\n💡 N'hésite pas à demander des précisions !")
         else:
             await sent.edit_text("Désolé, je n'ai pas obtenu de réponse. Réessaie.")
+
+    except asyncio.TimeoutError:
+        await sent.edit_text("⚠️ Réponse trop lente, réessaie.")
 
     except Exception as e:
         print(f"Erreur texte: {e}")
@@ -161,12 +192,15 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
             }
         ]
 
-        response = await stream_response(sent, messages, VISION_MODEL)
+        response = await generate_response(sent, messages, VISION_MODEL)
 
         if response:
             await sent.edit_text(f"{response}\n\n💡 N'hésite pas à demander des précisions !")
         else:
             await sent.edit_text("Désolé, je n'ai pas pu analyser la photo. Réessaie.")
+
+    except asyncio.TimeoutError:
+        await sent.edit_text("⚠️ Réponse trop lente, réessaie.")
 
     except Exception as e:
         print(f"Erreur photo: {e}")
